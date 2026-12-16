@@ -1,0 +1,119 @@
+ERROR HANDLING - how this design PREVENTS, CORRECTS, RECOVERS and VERIFIES
+==========================================================================
+
+THE REAL-LIFE PROBLEM
+  In every SoC, data moves between blocks on DIFFERENT clocks. On the way
+  it can be damaged in 3 ways:
+    a) metastability at the clock crossing  -> garbage values
+    b) bit flips in the buffer memory       -> "soft errors" caused by
+       alpha particles, cosmic-ray neutrons, voltage noise
+    c) lost words                           -> overflow, dropped transfers
+  Detecting errors is not enough for cars (ISO 26262), aircraft, servers or
+  satellites: the system must REPAIR them and keep running. This design does.
+
+  sender (100 MHz)                                       receiver (37 MHz)
+  PRBS data -> +seq -> ECC encode -> [ async FIFO ] -> ECC decode -> seq check -> PRBS checker
+                  ^   replay buffer                                     |
+                  +------------- ack + NAK (back across the clocks) ----+
+
+--------------------------------------------------------------------------
+LAYER 1: PREVENT   (async_fifo.v, wptr_full.v, rptr_empty.v, sync_2ff.v)
+--------------------------------------------------------------------------
+  * 2-flip-flop synchronizers: the 1st FF may go metastable, it gets a full
+    clock period to settle before the 2nd FF samples it.
+  * Gray-code pointers: only 1 bit changes per step, so a pointer is never
+    read as a wrong number while it changes.
+  * full / empty flags (pessimistic): the writer never overwrites, the
+    reader never reads an empty slot.
+  -> errors of type (a) and overflow never happen.
+
+--------------------------------------------------------------------------
+LAYER 2: CORRECT   (secded.v)  - Hamming SECDED ECC
+--------------------------------------------------------------------------
+  Every word is stored with 6 extra check bits (23 payload -> 29 bits).
+    5 Hamming bits: check bit 2^i = XOR of all bit positions with bit i set
+    1 overall parity bit
+  At the receiver the 5 XORs are recomputed -> "syndrome":
+    syndrome = position number of the wrong bit -> flip it back = CORRECTED
+    overall parity tells 1 error (odd) from 2 errors (even)
+  Result:  1-bit error -> fixed on the spot, no time lost   (ECC FIXED +1)
+           2-bit error -> detected, cannot be fixed -> layer 3
+  Real use: ECC RAM in servers, caches in CPUs, automotive and space chips.
+
+--------------------------------------------------------------------------
+LAYER 3: RECOVER   (link_tx.v, link_rx.v) - sequence numbers + NAK + replay
+--------------------------------------------------------------------------
+  * Every word carries a 6-bit SEQUENCE NUMBER (like page numbers).
+    If seq jumps (5, 6, 8) the receiver knows word 7 is missing.
+  * The sender keeps the last 32 words in a REPLAY BUFFER.
+  * When a word is missing, or has a 2-bit error, the receiver sends a
+    NAK ("please resend") back to the sender, together with ACK = the seq
+    it expects. Both cross the clock boundary safely:
+       ACK is Gray-coded + 2-FF synchronizer (same trick as FIFO pointers)
+       NAK is a toggle bit + 2-FF synchronizer + 1 extra FF (arrives after ACK)
+  * The sender rewinds to ACK and sends again from the replay buffer.
+  * An EPOCH bit (flips at every resend) marks old words still in the FIFO,
+    so the receiver throws them away instead of asking again.
+  * WINDOW: max 31 words not yet acknowledged, so the replay buffer never
+    overwrites a word the receiver may still need.
+  Result:  lost word / 2-bit error -> re-sent automatically   (RETRIES +1)
+  Real use: PCIe data-link layer (ACK/NAK + replay buffer), Ethernet/TCP,
+            USB, Wi-Fi - all called "ARQ" (Automatic Repeat reQuest).
+
+--------------------------------------------------------------------------
+LAYER 4: VERIFY    (data_checker.v, prbs16_next.v) - PRBS-16 checker
+--------------------------------------------------------------------------
+  The data is a PRBS-16 (LFSR x^16+x^14+x^13+x^11+1) sequence. The checker
+  has its own LFSR, so it knows every word that SHOULD arrive. It checks the
+  FINAL output, after all repairs. It classifies: good / corrupted / lost.
+  Result:  OUT ERRORS = errors the protection could NOT hide.
+           With protection ON this stays 0, even while faults are injected.
+  Real use: PRBS testers in SerDes links, memory BIST.
+
+--------------------------------------------------------------------------
+FAULT INJECTION -> WHAT HAPPENS
+--------------------------------------------------------------------------
+                         protection OFF (SW5 down)   protection ON (SW5 up)
+  SW7  flip 1 bit        OUT ERRORS +1  (ERR!)       ECC FIXED +1, output OK
+  BTNU flip 2 bits       OUT ERRORS +1  (ERR!)       RETRIES   +1, output OK
+  SW6  lose a word       OUT ERRORS +1  (ERR!)       RETRIES   +1, output OK
+  The bits are flipped in the stored codeword, as if the FIFO memory had a
+  soft error - exactly the fault ECC is designed for.
+
+--------------------------------------------------------------------------
+VERIFICATION DONE
+--------------------------------------------------------------------------
+  tb_secded       : 21,180 cases - EVERY 1-bit error corrected, EVERY 2-bit
+                    error detected (all 406 bit pairs)
+  tb_zedboard_top : faults at all speed combinations, ON and OFF, burst of
+                    faults during a resend, OLED values, reset
+  extra stress run: 6,000 random faults (one every ~60 clocks): 0 output
+                    errors, no deadlock, data kept flowing
+
+--------------------------------------------------------------------------
+VIVA QUESTIONS
+--------------------------------------------------------------------------
+Q: Why not only ECC?
+A: ECC fixes 1-bit errors only. 2-bit errors and lost words cannot be fixed
+   by ECC - they need a resend. Real systems combine both (PCIe: ECC/CRC +
+   replay).
+Q: Why not only resend?
+A: A resend costs time (the words in flight are thrown away). Most soft
+   errors are single-bit, and ECC fixes them instantly with no delay.
+Q: How many check bits for 23 data bits, and why?
+A: Hamming needs 2^r >= k + r + 1: r = 5 for k = 23 (32 >= 29), plus 1
+   overall parity bit for double-error detection = 6.
+Q: How do ack and nak cross the clock boundary safely?
+A: ack is Gray-coded and only moves +1 per clock, so a 2-FF synchronizer
+   is safe (same as the FIFO pointers). nak is a single toggle bit with one
+   extra FF, so the sender sees the right ack before it sees the nak.
+Q: What if the resent word is also damaged?
+A: It is checked again; 1-bit -> ECC fixes it, missing -> another NAK.
+   The stress test injected faults every ~60 clocks with 0 output errors.
+Q: Why the epoch bit?
+A: After a NAK, the FIFO still holds old words with "wrong" seq numbers.
+   Without the epoch the receiver would NAK again for each of them.
+Q: What does it cost?
+A: 6 check bits + 7 header bits per word, a 32-word replay buffer in
+   LUT-RAM, and ~135 LUTs of logic - still about 40 % fewer LUTs than the
+   original design without any protection.

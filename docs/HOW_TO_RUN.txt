@@ -1,0 +1,121 @@
+RELIABLE CLOCK-DOMAIN-CROSSING LINK ON ZEDBOARD
+Asynchronous FIFO + SECDED ECC + Retransmission + LFSR Data Integrity Checker
+Board: Digilent ZedBoard   Part: xc7z020clg484-1   Tool: Xilinx Vivado
+Pmod : Pmod OLED (128 x 32 display) on connector JA
+==========================================================================
+
+FOLDERS
+  design/       15 Verilog files that go into the FPGA  (top = zedboard_top)
+  sim/          6 Verilog testbenches (simulation only)
+  constraints/  zedboard.xdc  (pins + clock + timing rules, all LVCMOS33)
+  ERROR_HANDLING.txt   how errors are prevented, corrected, recovered, checked
+  LUT_OPTIMIZATION.txt how the LUT count was kept low
+
+WHAT THE PMOD OLED SHOWS (updated every 20 ms)
+  +----------------+
+  |FIFO 16 ON  PASS|   words in FIFO, protection ON/OFF, status
+  |ECC FIXED  00001|   words repaired by ECC (1-bit errors)
+  |RETRIES    00002|   words re-sent (lost words, 2-bit errors)
+  |OUT ERRORS 00000|   errors that reached the output (should stay 0 when ON)
+  +----------------+
+  status: RUN  = data flowing, not yet 1 million good words
+          PASS = more than 1 million good words, zero output errors
+          ERR! = at least one error reached the output since the last reset
+
+SWITCHES AND BUTTONS
+  SW0 sender ON              SW1 receiver ON
+  SW2 slow sender (1/8)      SW3 slow receiver (1/8)
+  SW4 LED view: down = status, up = FIFO fill bar
+  SW5 PROTECTION: up = ON (ECC + resend), down = OFF
+  SW6 flip  -> lose one word         SW7 flip  -> flip 1 bit in one word
+  BTNU push -> flip 2 bits in one word   (BTNU = top button of the "+")
+  BTNC push -> reset                     (BTNC = centre button)
+
+LEDS (SW4 down)
+  LD0 FIFO full    LD1 FIFO empty    LD2 ECC fixed a bit   LD3 a word was re-sent
+  LD4 writing      LD5 reading       LD6 ERROR at output   LD7 PASS
+
+--------------------------------------------------------------------------
+1. CREATE THE PROJECT   (folder path: English letters, no spaces, e.g. C:\fpga)
+--------------------------------------------------------------------------
+  Vivado -> Create Project -> Next
+  Name: lfsr_async_fifo   -> RTL Project -> Next
+  Add Sources : Add Files -> select ALL 15 files in design/
+                Target language: Verilog
+  Add Constraints : Add Files -> constraints/zedboard.xdc
+  Default Part : xc7z020clg484-1
+  Finish.  In Sources, "zedboard_top" must be bold (top).
+
+--------------------------------------------------------------------------
+2. ADD THE TESTBENCHES
+--------------------------------------------------------------------------
+  Add Sources -> "Add or create simulation sources" -> Add Files
+  -> select all 6 files in sim/  -> Finish
+  Under "Simulation Sources": right-click tb_zedboard_top -> Set as Top
+
+--------------------------------------------------------------------------
+3. SIMULATE   (Run Behavioral Simulation, then type  run all  in Tcl Console)
+--------------------------------------------------------------------------
+  tb_zedboard_top -> *** BOARD TOP TEST PASSED ***  (protection ON/OFF, stress)
+  tb_secded       -> *** ECC TEST PASSED ... ***    (all 1-bit fixed, 2-bit found)
+  tb_oled_ctrl    -> draws the screen with '#', *** OLED TEST PASSED ***
+  tb_prbs16       -> *** LFSR TEST PASSED (maximal length) ***
+  tb_data_checker -> *** CHECKER TEST PASSED ***
+  tb_async_fifo   -> *** TEST PASSED: ... 0 errors ***
+  (to run another one: right-click it -> Set as Top -> run again)
+
+--------------------------------------------------------------------------
+4. BUILD
+--------------------------------------------------------------------------
+  Run Synthesis -> Run Implementation -> Generate Bitstream
+  Report Timing Summary: "All user specified timing constraints are met"
+  Report Utilization: note LUTs, FFs, BRAM (1 BRAM = the OLED font, on purpose)
+
+--------------------------------------------------------------------------
+5. BOARD SETUP (power OFF while plugging!)
+--------------------------------------------------------------------------
+  Jumpers JP8, JP9, JP10 -> GND   (JTAG boot mode)
+  Pmod OLED -> connector JA, screen up, its pin 1 on JA1
+  Micro-USB -> port "PROG" (J17),  12 V power -> switch SW8 ON
+  All slide switches DOWN
+
+--------------------------------------------------------------------------
+6. PROGRAM
+--------------------------------------------------------------------------
+  Open Hardware Manager -> Open Target -> Auto Connect
+  Right-click xc7z020_1 -> Program Device -> Program
+  DONE LED on. After ~0.1 s the OLED shows:  FIFO 00 OFF RUN
+
+--------------------------------------------------------------------------
+7. DEMO   (wait ~1 second between steps)
+--------------------------------------------------------------------------
+  A) the FIFO
+     SW0 up                 -> FIFO 16 (full)    LD0 on
+     SW0 down, SW1 up       -> FIFO 00 (empty)   LD1 on
+     SW0 + SW1 up           -> RUN, then PASS    LD4, LD5 blink
+
+  B) protection OFF (SW5 down): errors get through
+     flip SW7               -> ERR!, OUT ERRORS 00001, LD6 on
+     press BTNU             -> OUT ERRORS 00002
+     flip SW6               -> OUT ERRORS 00003
+     press BTNC (reset)     -> all 00000, RUN, then PASS
+
+  C) protection ON (SW5 up): the SAME faults are repaired
+     flip SW7               -> ECC FIXED 00001   (bit corrected, LD2 on)
+     press BTNU             -> RETRIES 00001     (word re-sent, LD3 on)
+     flip SW6               -> RETRIES 00002     (lost word re-sent)
+     OUT ERRORS stays 00000 and the status stays PASS!
+
+  D) speeds: SW2 or SW3 up -> FIFO almost empty / almost full,
+     faults are still repaired.
+
+PINS (in zedboard.xdc, all LVCMOS33)
+  GCLK Y9 (100 MHz)   BTNC P16   BTNU T18
+  SW0..SW7: F22 G22 H22 F21 H19 H18 H17 M15
+  LD0..LD7: T22 T21 U22 U21 V22 W22 U19 U14
+  Pmod OLED on JA:  JA1 Y11 CS     JA2 AA11 SDIN   JA3 (not used)  JA4 AA9 SCLK
+                    JA7 AB11 D/C   JA8 AB10 RES    JA9 AB9 VBATC   JA10 AA8 VDDC
+
+IF THE OLED STAYS DARK
+  - Is it in JA, pin 1 to JA1, screen facing up? Did you Program Device?
+  - Did you press PROG by mistake? (it erases the FPGA - program again)

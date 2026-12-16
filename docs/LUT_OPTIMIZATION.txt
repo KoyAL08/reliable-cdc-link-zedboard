@@ -1,0 +1,91 @@
+LUT OPTIMIZATION - what was changed and why
+==========================================================================
+The LUT-saving techniques below were applied first (same function, about
+half the LUTs). That freed room to add the error CORRECTION features
+(ECC + retransmission) and still stay far below the original design.
+
+RESULT (Xilinx 7-series synthesis, xc7z020)
+--------------------------------------------------------------------------
+                          ORIGINAL   OPTIMIZED   FINAL (with ECC + resend)
+  function               detect only  detect only  prevent+correct+recover+verify
+  Slice LUTs                 968         448          583   (-40 % vs original)
+  Flip-flops                 417         425          487
+  Block RAM (RAMB18)           0           1            1   (OLED font table)
+
+  Where the LUTs of the FINAL design go:
+    OLED driver ~211   ECC decoder ~51   ECC encoder ~19   sender ~68
+    receiver ~57       checker ~54       2 LFSR blocks ~48  FIFO ~56  other ~20
+
+  Numbers are from an open-source synthesis run for the same chip.
+  Vivado's own numbers will be a little different. For your slides, use
+  Vivado: Open Synthesized Design -> Report Utilization.
+
+THE 7 OPTIMIZATIONS (in simple words)
+--------------------------------------------------------------------------
+1) ONE number-to-decimal converter instead of THREE        (OLED, biggest win)
+   The OLED shows 3 numbers as 5 decimal digits. "Double dabble" converts
+   binary -> decimal. Before: 3 copies, each made of pure logic (~35 "add 3"
+   cells each, done in one clock). After: ONE small converter that does
+   one bit per clock (16 clocks). It converts only the line that is being
+   drawn, while the page-address commands are sent (~200 clocks of free
+   time). Idea: trade TIME for AREA - the OLED is slow anyway.
+
+2) 5-bit character codes instead of 8-bit ASCII             (OLED)
+   Codes 0..9 ARE the digits 0..9, so a digit goes to the font table
+   directly, no "+ 0x30". Fewer address bits -> smaller tables.
+   The fill level (0..16) also uses the same converter, so the old
+   "tens / ones" logic is gone.
+
+3) Font table moved into a Block RAM                         (OLED)
+   The 5x7 font is a ROM. With  (* rom_style = "block" *)  Vivado puts it
+   in one Block RAM. The ZedBoard has 140 BRAMs and the project used 0,
+   so this is "free". Before, the font was built from ~150 LUTs.
+
+4) One shared 1 ms timer                                     (OLED)
+   The 20 ms pause between screens re-uses the 1 ms timer of the power-on
+   sequence (wait 20 x 1 ms). Before there was a separate 20 ms counter.
+
+5) Only ONE LFSR block in the sender                         (link_tx)
+   "Lose a word" (SW6) used to jump 2 LFSR steps at once -> needed a 2nd
+   XOR network + a 16-bit mux. Now it simply does NOT write one LFSR value:
+   in that clock the LFSR steps normally but winc is held low. Same result.
+
+6) Only ONE LFSR block in the checker                        (data_checker)
+   To re-align after a lost word, the checker needs next(received word).
+   Before: a 2nd XOR network for next(rdata). Now: expected <= rdata, then
+   ONE extra clock ("relock") steps it with the same LFSR block. During that
+   clock rinc = 0, so no word is missed - the FIFO just holds it 1 clock.
+   Also: the good-word counter only needs to reach 2^20 (1 million) for
+   PASS, so it is 21 bits and stops there (was 32 bits).
+
+7) Shared debounce prescaler                                 (debounce, link_tx)
+   Before: each debouncer had its own 20-bit counter. Now ONE free-running
+   counter makes a "tick" every ~5 ms for both debouncers (and its low 3
+   bits also give the slow-mode 1-in-8 slot). Each debouncer only keeps a
+   2-bit tick counter: switch must be steady for 3 ticks (~10-15 ms).
+
+HOW TO SAY IT TO SIR (one line)
+--------------------------------------------------------------------------
+"I reduced the LUT count by about half by sharing hardware: one sequential
+ BCD converter instead of three combinational ones, one LFSR block per side
+ instead of two, one shared debounce prescaler, and by moving the font ROM
+ into an unused Block RAM - with no change in function, verified by all
+ five testbenches."
+
+POSSIBLE VIVA QUESTIONS
+--------------------------------------------------------------------------
+Q: Did the optimization change timing or speed?
+A: The FIFO data path is unchanged (still 100 MHz write / 37 MHz read).
+   The OLED converter takes 16 extra clocks per line, which is hidden in
+   the ~200 clocks of page commands. The checker pauses 1 clock only after
+   a lost word or re-sync (rare events), and the FIFO holds the data.
+Q: Why not move everything to BRAM?
+A: BRAM has a registered (1-clock-late) output. The font is read long
+   before it is needed, so that is fine. The FIFO uses first-word-fall-
+   through (data ready without waiting), so it stays in LUTRAM.
+Q: FFs went up by 8 - is that bad?
+A: No. The ZedBoard has 106,400 FFs and 53,200 LUTs; LUTs are the scarcer
+   resource, and a few FFs for the converter replace hundreds of LUTs.
+Q: How did you prove nothing broke?
+A: All 5 self-checking testbenches pass, including the OLED test that
+   reads the screen back pixel by pixel and the full board test.
